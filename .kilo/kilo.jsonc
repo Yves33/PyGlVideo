@@ -1,0 +1,43 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "model": "albert/gpt-oss-120b",
+  "small_model": "ollama/qwen2.5-coder:1.5b",
+  "permission": {
+    "read": { "*": "allow", ".env": "deny", "*.env.*": "deny", "*.key": "deny", "*.pem": "deny", "id_rsa*": "deny", ".env.example": "allow" },
+    "glob": "allow",
+    "grep": "allow",
+    "websearch": "allow",
+    "webfetch": "allow",
+    "edit": "ask",
+    "write": "ask",
+    "bash": {
+      "*": "ask",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git branch*": "allow",
+      "ls*": "allow",
+      "pwd": "allow",
+      "python -m pytest*": "allow",
+      "rm *": "deny",
+      "sudo *": "deny",
+      "git push*": "deny",
+      "git reset --hard*": "deny",
+      "curl * | *": "deny",
+      "sh -c *": "deny"
+    }
+  },
+  "instructions": ["AGENTS.md", ".kilo/rules/*.md"],
+  "indexing": {
+	  "enabled": true,
+	  "provider": "openai-compatible",
+	  "model": "bge-m3",
+	  "dimension": 1024,
+	  "vectorStore": "lancedb",
+	  "openai-compatible": { 
+      "baseUrl": "https://albert.api.etalab.gouv.fr/v1", 
+      "apiKey": "sk-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoyMDg4MiwidG9rZW5faWQiOjk4NzIyLCJleHBpcmVzIjoxODI3MjcwMDAwfQ.HAQgFzcqkoAXuhergK9dVTwcQZKxHbV0BSeBmViVLyQ"},
+	  "lancedb": {},
+	  "fileExtensions": [".py", ".pyi"]
+	}
+}

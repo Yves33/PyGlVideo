@@ -216,3 +216,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Fichiers locaux et cache Kilo Code
+.kilo/node_modules
+.kilo/package-lock.json
+.kilo/pnpm-lock.yaml
+.kilo/yarn.lock
+.kilo/bun.lock
+.kilo/tui.json
+.kilo/tui.jsonc
+.kilocode/node_modules
+.reference/
+
+# Continue local cache and personal configs
+.continue/index/
+.continue/*.sqlite
+.continue-debug/
+continuerc.json

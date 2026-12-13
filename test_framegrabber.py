@@ -1,6 +1,6 @@
 import os, pathlib
-os.environ["TEST_VIDEO_FILE"]="/home/yves/Devel/python/assets/videos/equi/rossa_equi.mp4"
-#os.environ["TEST_VIDEO_FILE"]="/home/yves/Devel/python/assets/videos/flat/windsurf_stamped.mkv"
+#os.environ["TEST_VIDEO_FILE"]="/home/yves/Devel/python/assets/videos/equi/rossa_equi.mp4"
+os.environ["TEST_VIDEO_FILE"]="/home/yves/Devel/python/assets/videos/flat/windsurf_stamped.mkv"
 #os.environ["TEST_VIDEO_FILE"]="/home/yves/Devel/python/assets/images/flat/windsurf.jpg"
 if not "TEST_VIDEO_FILE" in os.environ:
     print("You must define TEST_VIDEO_FILE environment variable to point to a video file for testing. ")
@@ -42,7 +42,15 @@ from pyglvideo import (GLBridgeYUV420,   # for gpu->(cpu)->gl->yuv_2_rgb
                      GLBridgeRGB,      # for gpu->(cpu)->gl
                      CudaBridgeNV12,   # for gl->y+uv->cuda/cpu->__dlpack__
                      CudaBridgeRGB,    # for gl->cuda/cpu->__dlpack__
+                     GLBridge          ## pixel format agnostic
                      )
+
+def merge(d1: dict, d2: dict) -> dict:
+  result = d1 | d2
+  for key, value in result.items():
+    if isinstance(value, dict) and isinstance(d1.get(key), dict):
+      result[key] = merge(d1[key], value)
+  return result
 
 ## notes
 ## GLBridgeYUV420 handles both yuv420 and yuv444. could be easily adapted to any planar format (rgb_planar)
@@ -61,57 +69,44 @@ from pyglvideo import (GLBridgeYUV420,   # for gpu->(cpu)->gl->yuv_2_rgb
 ## - tgt_format='yuv420' & is_hw_owned=False => 3 cpu buffer (y+uv)
 ## - tgt_format='rgb' & is_hw_owned=True     => 1 gpu buffer (rgb)
 ## - tgt_format='rgb' & is_hw_owned=False    => 1 cpu buffer (rgb)
-settings={
-    'dec':{
-        'av':{
-            ## with hwaccel='cuda' and is_hw_owned=True, av outputs 1 large y+uv plane (w, h*3//2)
-            ## with hwaccel='cuda' and is_hw_owned=False, av outputs y and uv planes
-            ## with hwaccel=None and is_hw_owned=False, av outputs y, u and v planes
-            'hwaccel':'cuda',     ## the difference is not that big, unless is_hw_owned==True. cuda may be a little faster.
-            'is_hw_owned':True,   ## keep data on gpu, otherwise is fetched back to cpu
-            'tgt_format':None,
-            },
-        'vali':{
-            ## vali decoder has the option do convert the surface to rgb, yuv420p, nv12
-            'tgt_format':'rgb', ## keep data to cuda on hw, otherwise is fetched back to cpu
-            'is_hw_owned':False,
-            },
-        'pil':{},
-        },
-    
-    'enc':{
-        'vali': {
-            'codec':'h264', ## h264 or hevc
-            'fps':29.97,    ## note that we provide fps as float and not as str!
-            'device':0,
-            'options':{
-                'preset':'default',
-                'bitrate':'10M',
-                'tuning_info': 'high_quality', 
-                'profile': 'high',
-                'gop':'15'
-                },
-            'glconvert':False,    ## For VALI, this should always be False
-            'is_hw_owned':True,   ## should we avoid cpu->cpu copies
-            },
-        'av':{
-            'fps':29.97,
-            ## use h264_nvenc, hevc_nvenc for hardware encode. see ffmpeg -codecs, and same options as ffmpeg cli except for '-' sign
-            ## pixel_format refers to destination pixel format, stored in stream. must be nv12 for gl->cuda direct transfer
-            ## set gl_convert to perform rgb->nv12 conversion in shader
-            ## to get cuda->opengl->cuda, use {'hwaccel':'cuda','is_hw_owned':True}
-            ## putframe now always recieve a tuple of np.arrays (when data is on cpu) or a tupple of dlpackObjects (when data is on gpu)
-            ## length of data is always 1 (rgb data) or 2 (y+uv data)
-            'codec':'h264_nvenc','options':{'pixel_format':'nv12','preset':'slow','crf':'22'},
-            #'codec':'h264_nvenc','options':{'pixel_format':'nv12','preset':'slow','crf':'22'},
-            #'codec':'h264',      'options':{'pixel_format':'nv12','preset':'slow','crf':'22'},
-            #'codec':'h264',      'options':{'pixel_format':'nv12','preset':'slow','crf':'22'},
-            'glconvert':True,    ## wether rgb to yuv should be performed on the gl side, or delegated to recorder
-            'is_hw_owned':True,   ## should we avoid cpu->cpu copies
-            },
-        }
-}
-BACKEND='av'
+## define allowed / working profiles
+## decode
+av_nvdec_gl     = {'hwaccel':'cuda', 'is_hw_owned':True,  'tgt_format':None} ## nvdec->gl ;     av outputs 1 large y+uv plane (w, h*3//2) (nv12)
+av_nvdec_cpu_gl = {'hwaccel':'cuda', 'is_hw_owned':False, 'tgt_format':None} ## nvdec->cpu->gl; av outputs y and uv planes (nv12)
+av_swdec_gl     = {'hwaccel':None, 'is_hw_owned':False, 'tgt_format':None}   ## cpudec->gl;     av outputs y, u and v planes (yuv420p)
+vali_nvdec_gl_rgb     = {'is_hw_owned':True, 'tgt_format':'rgb'}             ## nvdec->rgb->gl
+vali_nvdec_gl_nv12    = {'is_hw_owned':True, 'tgt_format':'nv12'}            ## nvdec->nv12->gl ; crashes
+vali_nvdec_gl_yuv420p = {'is_hw_owned':True, 'tgt_format':'yuv420p'}         ## nvdec->yuv420p->gl
+vali_nvdec_cpu_gl_rgb     = {'is_hw_owned':False, 'tgt_format':'rgb'}        ## nvdec->rgb->gl
+vali_nvdec_cpu_gl_nv12    = {'is_hw_owned':False, 'tgt_format':'nv12'}       ## nvdec->nv12->gl
+
+##encode
+av_h264_nvenc_gl_nv12={'codec':'h264_nvenc','glconvert':True, 'is_hw_owned':True, 'options':{'pixel_format':'nv12'}   } ## rgb(gl)->y+uv(gl)->nvenc(h264)
+av_h264_nvenc_cpu_rgb={'codec':'h264_nvenc','glconvert':False,'is_hw_owned':False,'options':{'pixel_format':'yuv420p'}} ## rgb(gl)->rgb(cpu)->nvenc(h264)
+av_h264_cpu_rgb      ={'codec':'h264',      'glconvert':False,'is_hw_owned':False,'options':{'pixel_format':'yuv420p'}} ## rgb(gl)->rgb(cpu)->swenc(h264)
+av_hevc_nvenc_gl_nv12={'codec':'hevc_nvenc','glconvert':True, 'is_hw_owned':True, 'options':{'pixel_format':'nv12'}   } ## rgb(gl)->y+uv(gl)->nvenc(hevc)
+
+vali_h264_nvenc_gl_nv12={'codec':'h264','device':0,'glconvert':False,'is_hw_owned':True} ## fails in VALI
+vali_h264_nvenc_gl_rgb={'codec':'h264','device':0,'glconvert':False,'is_hw_owned':True}
+vali_h264_nvenc_cpu_rgb={'codec':'h264','device':0,'glconvert':False,'is_hw_owned':True}
+
+settings={ 'dec':{ 'av':  av_nvdec_gl,
+                   'vali':vali_nvdec_gl_yuv420p,
+                   'pil':{},
+                 },
+           'enc':{ 'av':merge({'fps':29.97,'options':{'preset':'slow','crf':'22'}} ,
+                                av_hevc_nvenc_gl_nv12),
+                   'vali': merge({  'fps':29.97,    ## note that we provide fps as float and not as str!
+                                    'device':0,
+                                    'options':{ 'preset':'P4',
+                                                'tuning_info': 'high_quality', 
+                                                'profile': 'main', ## hevc: 'main'|'main10'|'rext'; h264: 'main'|'high'|...
+                                                'bitrate':'10M',
+                                                'gop':'30'
+                                                }},
+                                vali_h264_nvenc_gl_nv12)
+                }}  
+BACKEND='vali'
 TEST_RECORDING=True
 
 class FPSCounter:
@@ -268,18 +263,19 @@ class WindowEvents(mglw.WindowConfig):
         self.player.load(srcfile)
         self.player_texture=self.ctx.texture((self.player.width,self.player.height),3,None)
         
-        if self.player.backend in['av','vali']:
-            if self.player.grabber.px_format in ['yuv420p','yuv420','yuvj420p','yuv444']:
-                self.bridge=GLBridgeYUV420(self.player.grabber,self.player_texture.glo,self.player.grabber.px_format)
-            elif self.player.grabber.px_format in ['nv12','cuda']:
-                self.bridge=GLBridgeNV12(self.player.grabber,self.player_texture.glo)
-            elif self.player.grabber.px_format in ['rgb','rgb24']:
-                self.bridge=GLBridgeRGB(self.player.grabber,self.player_texture.glo)
-            else:
-                print(f"unknown pixel format:{self.player.grabber.px_format}")
-                exit()
-        elif self.player.backend=='pil':
-            self.bridge=GLBridgeRGB(self.player.grabber,self.player_texture.glo)
+        # if self.player.backend in['av','vali']:
+        #     if self.player.grabber.px_format in ['yuv420p','yuv420','yuvj420p','yuv444']:
+        #         self.bridge=GLBridgeYUV420(self.player.grabber,self.player_texture.glo,self.player.grabber.px_format)
+        #     elif self.player.grabber.px_format in ['nv12','cuda']:
+        #         self.bridge=GLBridgeNV12(self.player.grabber,self.player_texture.glo)
+        #     elif self.player.grabber.px_format in ['rgb','rgb24']:
+        #         self.bridge=GLBridgeRGB(self.player.grabber,self.player_texture.glo)
+        #     else:
+        #         print(f"unknown pixel format:{self.player.grabber.px_format}")
+        #         exit()
+        # elif self.player.backend=='pil':
+        #     self.bridge=GLBridgeRGB(self.player.grabber,self.player_texture.glo)
+        self.bridge=GLBridge(self.player.grabber,self.player_texture.glo)
         self.player.status=2
         self.player.getframe()
         self.bridge.blit()
@@ -307,7 +303,7 @@ class WindowEvents(mglw.WindowConfig):
         changed, self.recording=imgui.checkbox("Record output",self.recording)
         if changed:
             if self.recording:
-                self.recorder=FrameRecorder(f"./output_{self.player.backend}.mp4",
+                self.recorder=FrameRecorder(f"../output_{self.player.backend}.mp4",
                                             self.fbo_width,self.fbo_height,
                                             backend=self.player.backend,
                                             codec=settings['enc'][BACKEND]['codec'],
@@ -331,7 +327,7 @@ class WindowEvents(mglw.WindowConfig):
         imgui.text(f" - timebase:  {self.player.grabber.frame_info.time_base.denominator}")
         imgui.text(f" - pts     :{self.player.grabber.frame_info.pts}")
         imgui.text(f" - index   :{self.player.grabber.movieidx}")
-        imgui.text(f" - time    :{self.player.grabber.movieposition}")
+        imgui.text(f" - time    :{self.player.grabber.movieposition}({float(self.player.grabber.movieposition)})")
         imgui.text("BUNDLE API" if BUNDLEAPI else "CLASSIC API")
         imgui.text("Decoder:")
         imgui.text(f" - backend : {self.player.backend}")
