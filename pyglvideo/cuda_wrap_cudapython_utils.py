@@ -14,11 +14,16 @@ class GPUArray:
             self.ptr=ptr
             self.width=w
             self.height=h
-            self.strides=(pitch,1)
-            self.dtype=np.dtype(np.uint8).str
+            self.strides = (pitch, dtype.itemsize) ## assert self.strides[1]==1
+            self.dtype = dtype.str
+            self._itemsize = dtype.itemsize
+        else:
+            raise RuntimeError(f"cudaMallocPitch failed with error {err}")
 
     def __del__(self):
-        cudart.cuMemFree(self.cuda_y)
+        if getattr(self, "ptr", None) is not None:
+            cudart.cudaFree(self.ptr)
+            self.ptr = None
 
     @property
     def __cuda_array_interface__(self):
@@ -31,20 +36,23 @@ class GPUArray:
                 }
                 
 class CUDAMappedPBOPtr:
-    def __init__(self,pbo):
+    def __init__(self,pbo, device_id=0):
         self.pbo=pbo
-        _dev=Device(0)
+        _dev = Device(device_id)
         _dev.set_current()
         self.stream=_dev.create_stream()
         self.resource=GraphicsResource.from_gl_buffer(pbo, flags="write_discard")
+        self.cuda_pbo = RegisteredBuffer(pbo)
     def __enter__(self):
         buffer=self.resource.map(stream=self.stream)
         return buffer.handle
     def __exit__(self, exc_type, exc_value, exc_traceback):
         self.resource.unmap()
+    def __del__(self):
+        self.resource.unregister()
 
 def cuda_memcpy_2d(src,dst, width, height,spitch,dpitch,**kwargs):
-    cudart.cudaMemcpy2D(src=src,
+    err,=cudart.cudaMemcpy2D(src=src,
                         dst=dst,
                         width=width,
                         spitch=spitch,
@@ -52,3 +60,5 @@ def cuda_memcpy_2d(src,dst, width, height,spitch,dpitch,**kwargs):
                         height=height,
                         kind=cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
                         )
+    if err:
+        raise RuntimeError(f"cudaMemcpy2D failed with error {err}")

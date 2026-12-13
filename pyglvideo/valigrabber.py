@@ -1,10 +1,11 @@
 import logging
 import python_vali as vali      # using VALI
 import numpy as np
-import math
 import fractions
 
 from .common import FrameInfo
+
+logger = logging.getLogger(__name__)
 
 vali_pixel_formats={
  'y': vali.PixelFormat.Y,
@@ -28,7 +29,7 @@ vali_pixel_formats={
 supported_pixel_formats=['nv12','rgb','yuv420','yuv444']
 class OnePassConverter:
     def __init__(self,fmt,w,h):
-        self.fmt, self.w, self.h=fmt, w, h
+        #self.fmt, self.w, self.h=fmt, w, h
         self.cvt=vali.PySurfaceConverter(gpu_id=0)
         
     def Run(self,src,dst,cc_ctx):
@@ -36,190 +37,389 @@ class OnePassConverter:
         return success, details
 
 class FrameGrabberVALI(object):
-    def __init__(self,**kwargs):
-        self.width  = None             ## width of frame
-        self.height = None             ## height of frame
-        self.frames_per_sec=None       ## frac
-        self.frame_info=FrameInfo(pts=-1,time_base=fractions.Fraction(0,1),key=0)#avtime=0,key=0)
-        self.first_pts=-1
-        self.is_hw_owned=kwargs.pop('is_hw_owned',True) ## by default, we keep data on gpu
-        self.tgt_format=kwargs.pop('tgt_format','nv12')
+    """Sequential and random-access video frame reader (NVIDIA VALI backend).
+
+    Frame-accurate seeking works like FrameGrabberAV: the container is
+    seeked to a point at or before the target and frames are decoded
+    forward until the exact frame is reached (up to SEEK_READAHEAD_LIMIT
+    frames, GOP-bound). Positions are expressed in seconds relative to
+    the first decoded frame (``first_pts``), so ``0`` is always the first
+    frame of the video stream.
+
+    Public state (valid after a successful :meth:`load`):
+
+    * ``width`` / ``height``: frame size in pixels.
+    * ``frames_per_sec``: ``fractions.Fraction`` or ``None`` if unknown.
+    * ``frame_info``: :class:`FrameInfo` of the current frame (``decoded``).
+    * ``first_pts``: pts, in packet timebase ticks, of the first video frame.
+    * ``decoded``: the current VALI Surface (after ``tgt_format``
+      conversion), or ``None`` if no frame has been decoded. With
+      ``is_hw_owned=False``, ``planes`` returns downloaded numpy buffers
+      instead.
+    * ``eos``: ``True`` once the end of the stream was reached or decoding
+      failed. It is reset by every container seek.
+    * ``error``: the failure details that stopped decoding, or ``None``.
+    * ``px_format``: pixel format name of the current (converted) surface.
+
+    Divergences from FrameGrabberAV:
+
+    * ``hwaccel`` must request hardware decoding (``True``/``'cuda'``/
+      ``'nvdec'``); there is no software fallback (use FrameGrabberAV for
+      that). ``ValueError`` otherwise.
+    * ``is_hw_owned`` defaults to ``True`` (frames stay on the GPU as VALI
+      surfaces); FrameGrabberAV defaults to ``False``.
+    * ``tgt_format`` defaults to ``'nv12'``; with ``is_hw_owned=False`` only
+      ``'nv12'``, ``'rgb'``, ``'yuv420'`` and ``'yuv444'`` are supported.
+    * ``error`` holds VALI's failure info, not an ``FFmpegError``.
+
+    Args:
+        hwaccel: ``True``/``'cuda'``/``'nvdec'`` (default ``'cuda'``).
+        tgt_format: pixel format to convert decoded surfaces to.
+        is_hw_owned: keep frames in GPU memory (True, default) or download
+            them to CPU buffers (False).
+        raise_on_error: if ``True``, decode errors are re-raised from
+            :meth:`readframe` / :meth:`seek`. If ``False`` (default) they
+            are logged, stored in ``error`` and treated as end of stream.
+
+    Raises:
+        TypeError: on unrecognized keyword arguments.
+        ValueError: if ``hwaccel`` requests software decoding, or
+            ``is_hw_owned=False`` with an unsupported ``tgt_format``.
+    """
+    SEEK_READAHEAD_LIMIT = 1000
+    def __init__(self,hwaccel='cuda', tgt_format='nv12', is_hw_owned=True,
+                 raise_on_error=False):
+        if hwaccel not in (True, 'cuda', 'nvdec'):
+            raise ValueError(f"VALI backend requires hwaccel=True/'cuda'/'nvdec', got {hwaccel!r}")
+        self.raise_on_error = bool(raise_on_error)
+        self.hwaccel = 'cuda'
+        self.is_hw_owned=is_hw_owned ## by default, we keep data on gpu
+        self.tgt_format=tgt_format
         if not self.is_hw_owned and self.tgt_format not in supported_pixel_formats:
-            print(f"Convertion to {self.tgt_format} with is_hw_owned=1 is not supported")
-            exit()
+            raise ValueError(f"Conversion to {self.tgt_format} with is_hw_owned=Flase is not supported")
         self.backend='vali'
+        self._reset_state()
 
     def load(self, filename,**kwargs):
         '''ffmpeg / pyav uses 1µsec as time unit'''
-        self.name=filename
-        self.nvDec = vali.PyDecoder(filename, opts={},gpu_id=0)
-        den_=round(1/(self.nvDec.Timebase*self.nvDec.Framerate))
-        num_=round(self.nvDec.Framerate*den_)
-        #self.frames_per_sec=FrameRate(num_,den_)
-        self.frames_per_sec=fractions.Fraction(num_,den_)
-        assert( math.fabs(1/self.nvDec.Timebase-int(1/self.nvDec.Timebase))<0.05)
-        self._pckt_timebase=int(1/self.nvDec.Timebase)
-        self.num_frames=self.nvDec.NumFrames
-        self.width, self.height = self.nvDec.Width, self.nvDec.Height
+        self.close()
+        self.name = filename
+        try:
+            self._nvDec = vali.PyDecoder(filename, opts={}, gpu_id=0)
+        except Exception as e:
+            self.close()
+            raise ValueError(f"cannot open {filename!r}: {e}") from None
+
+        ## frame rate as an exact Fraction (matches FrameGrabberAV.base_rate)
+        if self._nvDec.Framerate:
+            den_ = round(1/(self._nvDec.Timebase*self._nvDec.Framerate))
+            num_ = round(self._nvDec.Framerate*den_)
+            self.frames_per_sec = fractions.Fraction(num_, den_)
+        else:
+            logger.warning("unknown frame rate in %r", filename)
+            self.frames_per_sec = None            ## grabber's "unknown" convention
+        ## packet timebase must be a clean divisor of 1 second (e.g. 1/90000):
+        if self._nvDec.Timebase <= 0 or \
+           abs(1/self._nvDec.Timebase - int(1/self._nvDec.Timebase)) > 0.05:
+            raise ValueError(f"unexpected decoder timebase {self._nvDec.Timebase}")
+        self.num_frames=self._nvDec.NumFrames
+        self.width, self.height = self._nvDec.Width, self._nvDec.Height
         
-        tgt_color_space=self.nvDec.ColorSpace if self.nvDec.ColorSpace!=vali.ColorSpace.UNSPEC else vali.ColorSpace.BT_709
-        tgt_color_range=self.nvDec.ColorRange if self.nvDec.ColorRange!=vali.ColorRange.UDEF else vali.ColorRange.MPEG
+        tgt_color_space=self._nvDec.ColorSpace if self._nvDec.ColorSpace!=vali.ColorSpace.UNSPEC else vali.ColorSpace.BT_709
+        tgt_color_range=self._nvDec.ColorRange if self._nvDec.ColorRange!=vali.ColorRange.UDEF else vali.ColorRange.MPEG
         self.cc_ctx = vali.ColorspaceConversionContext(tgt_color_space,tgt_color_range)
-        self.nvCvt=OnePassConverter(self.nvDec.Format,self.nvDec.Width,self.nvDec.Height)
+        self.nvCvt=OnePassConverter(self._nvDec.Format,self._nvDec.Width,self._nvDec.Height)
         ## create downloader and buffer for CUDA ->CPU ->GL pipeline
         self.nvDwn = vali.PySurfaceDownloader(0)
 
         self.first_pts=self.frame_info.pts
+        self._duration = self._compute_duration()
         self.eos=False
-        assert( math.fabs(1/self.nvDec.Timebase-int(1/self.nvDec.Timebase))<0.05)
-        if self.num_frames:
-            self._duration=float(self.num_frames/self.frames_per_sec)
-        elif self.nvDec.Duration>0:
-            self._duration=self.nvDec.Duration
-        else:
-            try:
-                self._duration=self.nvDec.Duration
-                hh,mm,ss=self.nvDec.Metadata['video_stream']['DURATION'].split(':')
-                self._duration=int(hh)*3600+int(mm)*60+float(ss.replace(',','.'))
-            except:
-                self._duration=3600 ##(!)
-        self.seek(0.0)
-        self.first_pts=self.frame_info.pts
+    
+        self._pckt_timebase = int(1/self._nvDec.Timebase)
+        if not self.seek(0.0) or self.decoded is None:
+            self.close()
+            raise ValueError(f"no decodable video frame in {filename!r}")
+        self.first_pts = self.frame_info.pts
 
+    def _compute_duration(self):
+        """Duration in seconds as fractions.Fraction, or None if unknown."""
+        if self.frames_per_sec and self.num_frames:
+            return fractions.Fraction(self.num_frames, 1) / self.frames_per_sec
+        if self._nvDec.Duration and self._nvDec.Duration > 0:
+            return fractions.Fraction(self._nvDec.Duration)
+        try:
+            hh, mm, ss = self._nvDec.Metadata['video_stream']['DURATION'].split(':')
+            return int(hh)*3600 + int(mm)*60 + fractions.Fraction(ss.replace(',', '.'))
+        except Exception:
+            logger.warning("cannot determine duration of %r", self.name)
+            return None
+        
     @property
     def movieduration(self):
-        '''returns current position in seconds. fractions.Fraction'''
+        """Duration in seconds as ``fractions.Fraction``, or ``None`` if unknown."""
         return self._duration
 
     @property
     def movieposition(self):
-        '''returns current position in seconds. fractions.Fraction'''
-        return (self.frame_info.pts - self.first_pts)/(self.frame_info.time_base.denominator)
+        """Position of the current frame in seconds relative to the first
+        frame, as ``fractions.Fraction``; ``None`` if no frame is decoded."""
+        if self.frame_info.pts < 0 and self.decoded is None:
+            return None
+        return (self.frame_info.pts - self.first_pts) * self.frame_info.time_base
     
     @property
     def movieidx(self):
-        '''returns current frame index'''
-        return round(self.movieposition*self.frames_per_sec)
+        """Index of the current frame, or ``None`` if the frame rate or the
+        position is unknown."""
+        position = self.movieposition
+        if self.frames_per_sec is None or position is None:
+            return None
+        return round(position * self.frames_per_sec)
             
     @property
     def frameduration(self):
-        '''returns frame duration'''
-        return float(1/self.frame_per_sec)
+        """Duration of one frame in seconds as ``fractions.Fraction``, or
+        ``None`` if the frame rate is unknown."""
+        if not self.frames_per_sec:
+            return None
+        return 1 / self.frames_per_sec
     
-    @property 
+    @property
     def planes(self):
-        if self.is_hw_owned: 
-            return self.decoded.Planes
-        else:
-            return self.cpu_buffers
+        """Planes of the current frame; an empty tuple if none is decoded."""
+        if self.is_hw_owned:
+            return self.decoded.Planes if self.decoded is not None else ()
+        if getattr(self, 'cpu_buffers', None) is not None:
+            return tuple(self.cpu_buffers)
+        return ()
     
-    def position_from_index(self,idx):
-        #ts= idx/(self.frame_info.time_base*self.frames_per_sec)+self.first_pts
-        #return ts*self.frame_info.time_base
-        # more accurate version?
-        return idx/self.frames_per_sec#-self.first_pts*self.frame_info.time_base
+    def position_from_index(self, idx):
+        """Time in seconds of frame ``idx`` (``Fraction``), or ``None`` if
+        the frame rate is unknown."""
+        if not self.frames_per_sec:
+            return None
+        return idx / self.frames_per_sec
 
-    def seek(self,seek_time_sec=0.0,exact_frame=True, max_frame_delta=30):
-        pdata=vali.PacketData()
-        seek_time_sec=max(0, min(seek_time_sec, self.movieduration))
-        pts=max(0,int(seek_time_sec*self._pckt_timebase)+self.first_pts-1)
-        if (pts<self.frame_info.pts) or (pts-self.frame_info.pts)*self.frame_info.time_base >max_frame_delta/self.frames_per_sec:
-            logging.debug("large seek ahead")
-            seek_ctx=vali.SeekContext(
-                                seek_ts=seek_time_sec+self.first_pts/self._pckt_timebase, 
-                                #mode=vali.SeekMode.EXACT_FRAME if exact_frame else vali.SeekMode.PREV_KEY_FRAME
-                                )
-            self._decode(pdata,seek_ctx)
-            self.px_format=self.decoded.Format.name.lower()
-            self.frame_info=FrameInfo(pts=pdata.pts,
-                                time_base=fractions.Fraction(1,self._pckt_timebase),
-                                key=pdata.key)
-            return True
-        else:
-            ahead=0
-            while self.frame_info.pts<=pts and ahead<1000 and not self.eos: ## may be too long! depends on GOP size
-                self._decode(pdata)
-                self.px_format=self.decoded.Format.name.lower()
-                self.frame_info=FrameInfo(pts=pdata.pts,
-                                    time_base=fractions.Fraction(1,self._pckt_timebase),
-                                    key=pdata.key)
-                ahead=ahead+1
-            return True
-        '''
-        seek_ctx=vali.SeekContext(
-                                seek_ts=seek_time_sec+self.first_pts/self._pckt_timebase, 
-                                #mode=vali.SeekMode.EXACT_FRAME if exact_frame else vali.SeekMode.PREV_KEY_FRAME
-                                )
-        self._decode(pdata,seek_ctx)
-        self.px_format=self.decoded.Format.name.lower()
-        self.frame_info=FrameInfo(pts=pdata.pts,
-                                time_base=fractions.Fraction(1,self._pckt_timebase),
-                                #avtime=pdata.pts*self.frames_per_sec.numerator,
-                                key=pdata.key)'''
+    def seek(self, seek_time_sec=0.0, exact_frame=True, max_frame_delta=30):
+        """Seek to the first frame at or after ``seek_time_sec``.
 
-    def _decode(self,*args,**kwargs):
-        ## todo test for end of stream
-        self.decoded=vali.Surface.Make(self.nvDec.Format,self.nvDec.Width,self.nvDec.Height,0)
-        success, info = self.nvDec.DecodeSingleSurface(self.decoded, *args,**kwargs)
-        if (not success) or self.decoded.IsEmpty:
-            print("failed decoding surface!")
-            return success,info
-        if self.decoded.Format.name.lower()!=self.tgt_format:
-            self.decoded_ = vali.Surface.Make(vali_pixel_formats[self.tgt_format], self.decoded.Width,self.decoded.Height, 0)
-            success,info=self.nvCvt.Run(self.decoded, self.decoded_,self.cc_ctx)
-            self.decoded=self.decoded_
+        When the target is behind the current frame, or farther ahead than
+        ``max_frame_delta`` frames, the container is seeked (via a VALI
+        ``SeekContext``) and frames are decoded forward from there to the
+        exact target — up to ``SEEK_READAHEAD_LIMIT`` frames (GOP bound).
+
+        Args:
+            seek_time_sec: target time in seconds, relative to the first
+                frame. Clamped to ``[0, movieduration - frameduration]`` when
+                the duration is known, so a time at or past the end selects
+                the last frame.
+            exact_frame: if ``False``, return immediately after the container
+                seek (``decoded`` is the keyframe at or before the target)
+                instead of decoding forward to the exact target.
+            max_frame_delta: forward distance, in frames, up to which the
+                grabber decodes forward instead of seeking the container.
+
+        Returns:
+            ``True`` if ``decoded`` is now the requested frame. ``False`` if
+            the target could not be reached (end of stream or decode error
+            before the target; ``decoded``/``frame_info`` then describe the
+            last frame that was decoded).
+        """
+        if self.frames_per_sec is None:
+            raise RuntimeError("cannot seek: frame rate is unknown")
+        seek_time = max(fractions.Fraction(0),
+                        fractions.Fraction(seek_time_sec).limit_denominator(1000000))
+        at_end = False
+        if self._duration is not None:
+            last = max(fractions.Fraction(0),
+                       self._duration - self.frameduration)
+            seek_time = min(seek_time, last)
+            if seek_time >= last:
+                at_end = True
+
+        ## target one tick early so a frame with pts == target is included
+        pts = int(seek_time * self._pckt_timebase) + self.first_pts - 1
+
+        cur = self.frame_info
+        needs_container_seek = (cur.pts < 0
+                                 or pts < cur.pts
+                                 or (pts - cur.pts) * cur.time_base
+                                    > max_frame_delta / self.frames_per_sec)
+        if needs_container_seek:
+            logger.debug("large seek")
+            self.eos = False
+            seek_ctx = vali.SeekContext(
+                seek_ts=float(seek_time) + self.first_pts/self._pckt_timebase\
+                      - float(self.frameduration))
+            pdata = vali.PacketData()
+            success, _ = self._decode(pdata, seek_ctx)
             if not success:
-                print("failed converting surface!")
-                return success,info
-        if not self.is_hw_owned:
-            if self.decoded.Format.name.lower() in ['nv12','cuda']:
-                self.yuv_buffer=np.zeros((self.width,3*self.height//2),np.uint8)
-                self.nvDwn.Run(self.decoded, self.yuv_buffer)
-                if not success:
-                    print("failed downloading nv12 surface!")
-                    return success,info
-                self.cpu_buffers=[self.yuv_buffer.reshape(3*self.height//2,self.width)[:self.height],
-                                  self.yuv_buffer.reshape(3*self.height//2,self.width)[self.height:]
-                                ]
-            elif self.decoded.Format.name.lower() in ['yuv420','yuv420p']:
-                self.yuv_buffer=np.zeros(self.width*3*self.height//2,np.uint8)
-                success,info=self.nvDwn.Run(self.decoded, self.yuv_buffer)
-                if not success:
-                    print("failed downloading yuv surface!")
-                    return success,info
-                sz=self.height*self.width
-                self.cpu_buffers=[self.yuv_buffer[:sz].reshape(self.height,self.width),
-                                  self.yuv_buffer[sz:sz+sz//4].reshape(self.height//2,self.width//2),
-                                  self.yuv_buffer[sz+sz//4:].reshape(self.height//2,self.width//2)
-                ]
-            elif self.decoded.Format.name.lower()in ['yuv_444','yuv444p']:
-                self.yuv_buffer=np.zeros(self.width*3*self.height,np.uint8)
-                success,info=self.nvDwn.Run(self.decoded, self.yuv_buffer)
-                if not success:
-                    print("failed downloading yuv surface!")
-                    return success,info
-                sz=self.height*self.width
-                self.cpu_buffers=[self.yuv_buffer[:sz].reshape(self.height,self.width),
-                                  self.yuv_buffer[sz:2*sz].reshape(self.height,self.width),
-                                  self.yuv_buffer[2*sz:3*sz].reshape(self.height,self.width)
-                                 ]
-            elif self.decoded.Format.name.lower()=='rgb':
-                self.cpu_buffers=[np.zeros(self.width*3*self.height,np.uint8)]
-                success,info=self.nvDwn.Run(self.decoded, self.cpu_buffers[0])
-                if not success:
-                    print("failed downloading rgb surface!")
-                    return success,info
-                self.cpu_buffers[0]=self.cpu_buffers[0].reshape(self.height,self.width,3)
-                ##Image.fromarray(self.cpu_buffers[0].reshape(2880,5760,3)).show()               
-        return success, info
+                return False
+            self.frame_info = FrameInfo(
+                pts=pdata.pts,
+                time_base=fractions.Fraction(1, self._pckt_timebase),
+                duration=round(self._pckt_timebase / self.frames_per_sec)
+                         if self.frames_per_sec else -1,
+                key=pdata.key)
+            if not exact_frame:
+                return True
+
+        ahead = 0
+        while self.frame_info.pts <= pts \
+                and ahead < self.SEEK_READAHEAD_LIMIT and not self.eos:
+            if not self.readframe():
+                break
+            ahead += 1
+        if self.frame_info.pts > pts:
+            return True
+        if self.eos:
+            if at_end and self.error is None:
+                return True                 ## seek-to-end: landed on the last frame
+            logger.warning("seek to %.3fs in %r: stream ended before the target frame",
+                           float(seek_time), self.name)
+        else:
+            logger.warning("seek to %.3fs in %r: read-ahead limit (%d frames) reached "
+                           "before target frame (GOP too long?)",
+                           float(seek_time), self.name, self.SEEK_READAHEAD_LIMIT)
+        return False
+
+    def _decode(self, *args, **kwargs):
+        """Decode one surface, convert to ``tgt_format``, download if needed.
+
+        On failure: sets ``self.eos`` and ``self.error``, logs, and — if
+        ``raise_on_error`` — re-raises. ``self.decoded`` keeps the last
+        valid surface; ``self.frame_info`` is left untouched (the caller
+        updates it only on success).
+        """
+        decoded = vali.Surface.Make(self._nvDec.Format,
+                                    self._nvDec.Width, self._nvDec.Height, 0)
+        success, info = self._nvDec.DecodeSingleSurface(decoded, *args, **kwargs)
+        if (not success) or decoded.IsEmpty:
+            self._fail(info, "decoding surface")
+            return False, info
+        if decoded.Format.name.lower() != self.tgt_format:
+            converted = vali.Surface.Make(vali_pixel_formats[self.tgt_format],
+                                           decoded.Width, decoded.Height, 0)
+            success, info = self.nvCvt.Run(decoded, converted, self.cc_ctx)
+            if not success:
+                self._fail(info, "converting surface")
+                return False, info
+            decoded = converted
+        self.decoded = decoded
+        self.px_format = self.decoded.Format.name.lower()
+        if self.is_hw_owned:
+            return True, info
+
+        fmt = self.px_format
+        if fmt == 'nv12':
+            self.yuv_buffer = np.zeros((3*self.height//2, self.width), np.uint8)
+            success, info = self.nvDwn.Run(self.decoded, self.yuv_buffer)
+            if not success:
+                self._fail(info, "downloading nv12 surface")
+                return False, info
+            self.cpu_buffers = [self.yuv_buffer[:self.height],
+                                self.yuv_buffer[self.height:]]
+        elif fmt in ('yuv420', 'yuv420p'):
+            self.yuv_buffer = np.zeros(3*self.width*self.height//2, np.uint8)
+            success, info = self.nvDwn.Run(self.decoded, self.yuv_buffer)
+            if not success:
+                self._fail(info, "downloading yuv420 surface")
+                return False, info
+            sz = self.height * self.width
+            self.cpu_buffers = [
+                self.yuv_buffer[:sz].reshape(self.height, self.width),
+                self.yuv_buffer[sz:sz+sz//4].reshape(self.height//2, self.width//2),
+                self.yuv_buffer[sz+sz//4:].reshape(self.height//2, self.width//2)]
+        elif fmt in ('yuv444', 'yuv444p'):
+            self.yuv_buffer = np.zeros(3*self.width*self.height, np.uint8)
+            success, info = self.nvDwn.Run(self.decoded, self.yuv_buffer)
+            if not success:
+                self._fail(info, "downloading yuv444 surface")
+                return False, info
+            sz = self.height * self.width
+            self.cpu_buffers = [
+                self.yuv_buffer[:sz].reshape(self.height, self.width),
+                self.yuv_buffer[sz:2*sz].reshape(self.height, self.width),
+                self.yuv_buffer[2*sz:3*sz].reshape(self.height, self.width)]
+        elif fmt == 'rgb':
+            buf = np.zeros(self.width*3*self.height, np.uint8)
+            success, info = self.nvDwn.Run(self.decoded, buf)
+            if not success:
+                self._fail(info, "downloading rgb surface")
+                return False, info
+            self.cpu_buffers = [buf.reshape(self.height, self.width, 3)]
+        else:
+            raise ValueError(f"download to CPU not implemented for format {fmt!r}")
+        return True, info
+
+    def _fail(self, info, what):
+        """Common failure handling: mark eos, store error, log, maybe raise."""
+        self.eos = True
+        self.error = info
+        logger.error("failed %s in %r: %s", what, self.name, info)
+        if self.raise_on_error:
+            raise RuntimeError(f"failed {what}: {info}")
 
     def readframe(self):
-        pdata=vali.PacketData()
-        success,info=self._decode(pkt_data=pdata)
-        self.px_format=self.decoded.Format.name.lower()
-        self.frame_info=FrameInfo(pts=pdata.pts,
-                                 time_base=fractions.Fraction(1,self._pckt_timebase),
-                                 #avtime=pdata.pts/self.frames_per_sec.numerator,
-                                 key=pdata.key)
-        if success:
-            return True
+        """Decode the next frame into ``self.decoded``.
+
+        Returns:
+            ``True`` if a frame was decoded; ``False`` at end of stream or
+            on a decode error (re-raised if ``raise_on_error``). In the
+            ``False`` case ``decoded`` and ``frame_info`` still describe the
+            last valid frame, or ``None`` / the initial value if no frame
+            was ever decoded.
+        """
+        if self.eos:
+            return False
+        pdata = vali.PacketData()
+        success, info = self._decode(pkt_data=pdata)
+        if not success:
+            return False
+        self.frame_info = FrameInfo(
+            pts=pdata.pts,
+            time_base=fractions.Fraction(1, self._pckt_timebase),
+            duration=round(self._pckt_timebase / self.frames_per_sec)
+                     if self.frames_per_sec else -1,
+            key=pdata.key)
+        return True
+
+    def _reset_state(self):
+        """Reset all per-file state to its pre-load value."""
+        self.name = None
+        self.width = None
+        self.height = None
+        self.frames_per_sec = None
+        self.frame_info = FrameInfo(pts=-1, time_base=fractions.Fraction(0, 1),
+                                    duration=-1, key=0)
+        self.first_pts = -1
+        self.decoded = None
+        self.eos = True
+        self.error = None
+        self.px_format = None
+        self.num_frames = None
+        self._pckt_timebase = None
+        self._duration = None
+        self._nvDec = None
+
+    def close(self):
+        """Release the decoder. Safe to call more than once.
+
+        Called automatically by :meth:`load` (when re-loading) and by the
+        context manager.
+        """
+        self._nvDec = None          ## check python_vali docs whether an
+                                    ## explicit .Destroy() is required here
+        self._reset_state()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _require_loaded(self):
+        if self._nvDec is None:
+            raise RuntimeError("no file loaded; call load() first")

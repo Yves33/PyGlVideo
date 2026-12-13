@@ -33,6 +33,14 @@ def __gl_unpack__(plane):
     try:
         info=dlpack.todict(plane.__dlpack__())['dl_tensor']
     except:
+        ## pydlpack's todict rejects DLPackObject (asdlpack output) - check the
+        ## device before falling back to the ctypes/cpu path
+        try:
+            dev_type,dev_id=plane.__dlpack_device__()
+            if 'CUDA' in str(dev_type):
+                raise RuntimeError('__gl_unpack__: CUDA plane cannot use the cpu fallback')
+        except AttributeError:
+            pass
         ## when av exports planar format, it outputs an unidimensionnal buffer
         ## unfortunately, reshaping copies the buffer!
         ## pycapsule=np.array(plane).reshape(plane.height,plane.width).__dlpack__()
@@ -62,8 +70,14 @@ def __gl_unpack__(plane):
     size_in_bytes=width_in_bytes*height
     ptr=info['data']
     device_id=info['device']['device_id']
-    device_type=2 if info['device']['device_type']=='DLCUDA' else 1
-    typestr=info['dtype']
+    device_type=2 if info['device']['device_type']=='DLCUDA' else 1 ## pydlpack 0.2.1: device_type is a string
+    #typestr=info['dtype']
+    def __dlpack_dtype_to_typestr(dtype):
+        base={'DLUInt':'u','DLInt':'i','DLFloat':'f'}.get(dtype['code'])
+        if base is None: ## dict.get returns None if key is missing
+            return None
+        return f"{'|' if dtype['bits']<=8 else '<'}{base}{dtype['bits']//8}"
+    typestr=__dlpack_dtype_to_typestr(info['dtype'])
     return gl_unpack_info(height=height,
                           width=width,
                           stride=stride,
@@ -73,16 +87,28 @@ def __gl_unpack__(plane):
                           ptr=ptr,
                           device_id=device_id,
                           device_type=device_type,
-                          typestr=None
+                          typestr=typestr
                           )
 
 def dlpack_to_pbo(info,pbo,offset,dst_stride=None):
+    if dst_stride is None:
+        dst_stride = info.stride
     if info.device_type==1:  ## data is on cpu
-        glBufferSubData(GL_PIXEL_UNPACK_BUFFER,
-                            offset,  
-                            info.width_in_bytes*info.height,
-                            cast(info.ptr,POINTER(c_byte))
-                            )
+        if dst_stride == info.stride:
+            glBufferSubData(GL_PIXEL_UNPACK_BUFFER,
+                                offset,
+                                #info.stride * info.height,  
+                                info.width_in_bytes*info.height,
+                                cast(info.ptr,POINTER(c_byte))
+                                )
+        else:
+            ## padded source, tight destination: copy row by row
+            row_bytes = min(info.stride, dst_stride)
+            for row in range(info.height):
+                glBufferSubData(GL_PIXEL_UNPACK_BUFFER,
+                                offset + row * dst_stride,
+                                row_bytes,
+                                cast(info.ptr + row * info.stride, POINTER(c_byte)))
     elif info.device_type==2:
         with CUDAMappedPBOPtr(pbo) as pbo_ptr:
             cuda_memcpy_2d(src=info.ptr,
@@ -92,7 +118,17 @@ def dlpack_to_pbo(info,pbo,offset,dst_stride=None):
                            spitch=info.stride,
                            dpitch=dst_stride if dst_stride else info.stride
                            )
-    
+
+def _gl_check_shader(shader, kind):
+    if not glGetShaderiv(shader, GL_COMPILE_STATUS):
+        log=glGetShaderInfoLog(shader)
+        raise RuntimeError(f"{kind} shader compile failed:\n{log}")
+
+def _gl_check_program(program):
+    if not glGetProgramiv(program, GL_LINK_STATUS):
+        log=glGetProgramInfoLog(program)
+        raise RuntimeError(f"program link failed:\n{log}")
+
 class GLBridgeOneshot:
     ## one shot blitter for still images
     def __init__(self,player,player_texture):
@@ -101,6 +137,7 @@ class GLBridgeOneshot:
         self.fired=True
         self.brightness=0.0
         self.contrast=1.0
+        self._released = False
 
     def release(self):
         pass
@@ -108,14 +145,19 @@ class GLBridgeOneshot:
     def blit(self,unit=GL_TEXTURE0):
         if self.fired:
             return
-        glActiveTexture(GL_TEXTURE1)
-        glBindTexture(GL_TEXTURE_2D,self.player_texture)
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0,0, 
-                        self.player.width, self.player.height,
-                        GL_RGB, GL_UNSIGNED_BYTE, 
-                        self.player.rgb.ctypes.data_as(POINTER(c_byte)) ## tobytes() will perform a copy of the array!
-                )
-        self.fired=True
+        rgb = self.player.rgb
+        glActiveTexture(unit)
+        glBindTexture(GL_TEXTURE_2D, self.player_texture)
+        ## handle padded numpy rows (bytes_per_px = itemsize*3 for GL_RGB)
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, rgb.strides[0] // (rgb.dtype.itemsize * 3))
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        rgb.shape[1], rgb.shape[0],     ## source of truth: the array itself
+                        GL_RGB, GL_UNSIGNED_BYTE,
+                        rgb.ctypes.data_as(POINTER(c_byte))  ## no tobytes(): no copy
+                        )
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        self.fired = True
 
 class CudaBridgeRGB:
     def __init__(self,src_texture,width=None, height=None,px_format='rgb',target='cuda'):
@@ -126,14 +168,20 @@ class CudaBridgeRGB:
         
         self.src_texture=src_texture
         if width is None or height is None:
-            self.width=glGetTexLevelParameteriv(self.src_texture,0,GL_TEXTURE_WIDTH)
-            self.height=glGetTexLevelParameteriv(self.src_texture,0,GL_TEXTURE_HEIGHT)
+            glActiveTexture(GL_TEXTURE0)
+            glBindTexture(GL_TEXTURE_2D, self.src_texture)
+            self.width = glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH)
+            self.height = glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT)
+            glBindTexture(GL_TEXTURE_2D, 0)
         else:
-            self.width=width
-            self.height=height
+            self.width = width
+            self.height = height
         self.px_format=px_format
         self.uv_scale=1
         self.target=target ## if None or False, buffers wil not be created
+        self.pbo_rgb = None
+        self.buffer_rgb = None
+        self._released = False
         if self.target:
             self.mkbuffers()
 
@@ -146,9 +194,17 @@ class CudaBridgeRGB:
     def release(self):
         ## must be explicilety called. we cannot rely on __del__ as grabage collection being asynchronous, 
         ## the __del__ function may be called after the context has been destroyed
-        if self.target:
-            glDeleteBuffers(21,np.array([self.pbo_rgb]))                   # release pbo
-        del self.buffer_rgb
+        # if self.target:
+        #     glDeleteBuffers(1,np.array([self.pbo_rgb]))                   # release pbo
+        # del self.buffer_rgb
+        if self._released:
+            return
+        self._released = True
+        if self.pbo_rgb is not None:
+            glDeleteBuffers(1, np.array([self.pbo_rgb]))
+            self.pbo_rgb = None
+        if self.buffer_rgb is not None:
+            self.buffer_rgb = None      ## drop the ref; cuda/numpy frees the memory
 
     def mkshaders(self):
         pass
@@ -212,19 +268,28 @@ class CudaBridgeNV12:
 
         self.src_texture=src_texture
         if width is None or height is None:
-            self.width=glGetTexLevelParameteriv(self.src_texture,0,GL_TEXTURE_WIDTH)
-            self.height=glGetTexLevelParameteriv(self.src_texture,0,GL_TEXTURE_HEIGHT)
+            glActiveTexture(GL_TEXTURE0)
+            glBindTexture(GL_TEXTURE_2D, self.src_texture)
+            self.width = glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH)
+            self.height = glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT)
+            glBindTexture(GL_TEXTURE_2D, 0)
         else:
-            self.width=width
-            self.height=height
+            self.width = width
+            self.height = height
         self.px_format=px_format
         self.uv_scale=2 if self.px_format=='nv12' else 1 ## to be adjusted. one needs 1 for nv24 and x/y secific for nv16
         self.mkshaders()
         self.mktextures()
         ## the bridge may be used only to perform rgb->y+uv transfer, while keeping everything to the gl side!
         self.target=target ## if None or False,buffers wil not be created
+        self.pbo_y = None
+        self.pbo_uv = None
+        self.buffer_y = None
+        self.buffer_uv = None
+        self._released = False
         if self.target:
             self.mkbuffers()
+        self._released = False
 
     def __del__(self):
         try:
@@ -233,22 +298,25 @@ class CudaBridgeNV12:
             pass
 
     def release(self):
+        if self._released:
+            return
+        self._released = True
         ## must be explicilety called. we cannot rely on __del__ as grabage collection being asynchronous, 
         ## the __del__ function may be called after the context has been destroyed
         glUseProgram(0)
         glDeleteProgram(self.program_y)               # release program
         glDeleteProgram(self.program_uv) 
-        for t in [self.ytex,self.uvtex]:   # release all threee textures
+        for t in [self.ytex,self.uvtex]:   # release all three textures
             glActiveTexture(GL_TEXTURE0)
             glBindTexture(GL_TEXTURE_2D,0)
             if glIsTexture(t):
-                glDeleteTextures(t)
+                glDeleteTextures(t) #glDeleteTextures(1, np.array([t]))
         glBindFramebuffer(GL_FRAMEBUFFER,0)
         glDeleteFramebuffers(2,np.array([self.fbo_y,self.fbo_uv]))
-        if self.target:
-            glDeleteBuffers(2,np.array([self.pbo_y,self.pbo_uv]))                   # release pbo
-        del self.buffer_y
-        del self.buffer_uv
+        if self.pbo_y is not None:
+            glDeleteBuffers(2, np.array([self.pbo_y, self.pbo_uv]))
+            self.pbo_y = self.pbo_uv = None
+        self.buffer_y = self.buffer_uv = None
 
     def mkshaders(self):
         cvt='''
@@ -278,6 +346,7 @@ class CudaBridgeNV12:
         vertex_shader = glCreateShader(GL_VERTEX_SHADER)
         glShaderSource(vertex_shader, vertex_shader_source)
         glCompileShader(vertex_shader)
+        _gl_check_shader(vertex_shader, "vertex")
 
         fragment_shader_source_uv = """
             #version 330 core
@@ -301,11 +370,13 @@ class CudaBridgeNV12:
         fragment_shader_uv = glCreateShader(GL_FRAGMENT_SHADER)
         glShaderSource(fragment_shader_uv, fragment_shader_source_uv)
         glCompileShader(fragment_shader_uv)
+        _gl_check_shader(fragment_shader_uv, "fragment_u")
 
         self.program_uv = glCreateProgram()
         glAttachShader(self.program_uv, vertex_shader)
         glAttachShader(self.program_uv, fragment_shader_uv)
         glLinkProgram(self.program_uv)
+        _gl_check_program(self.program_uv)
         self.tex_loc_uv=glGetUniformLocation(self.program_uv, b'rgbtex')
         #y= 0.257*r + 0.504*g +0.098*b;
         #v= 0.439*r - 0.368*g - 0.071*b + 0.5;
@@ -332,11 +403,13 @@ class CudaBridgeNV12:
         fragment_shader_y = glCreateShader(GL_FRAGMENT_SHADER)
         glShaderSource(fragment_shader_y, fragment_shader_source_y)
         glCompileShader(fragment_shader_y)
+        _gl_check_shader(fragment_shader_y, "fragment_y")
 
         self.program_y = glCreateProgram()
         glAttachShader(self.program_y, vertex_shader)
         glAttachShader(self.program_y, fragment_shader_y)
         glLinkProgram(self.program_y)
+        _gl_check_program(self.program_y)
         self.tex_loc_y=glGetUniformLocation(self.program_y, b'rgbtex')
         
         # --- Clean up now that we don't need these shaders anymore.
@@ -559,6 +632,7 @@ class GLBridgeNV12:
         self.contrast=1.0
         self.brightness=0.0
         self.numplanes=-1
+        self._released = False
 
     def __del__(self):
         try:
@@ -567,15 +641,18 @@ class GLBridgeNV12:
             pass
 
     def release(self):
+        if self._released:
+            return
+        self._released = True
         ## must be explicilety called. we cannot rely on __del__ as garbage collection being asynchronous, 
         ## the __del__ function may be called after the context has been destroyed
         glUseProgram(0)
         glDeleteProgram(self.program)               # release program
-        for t in [self.ytex,self.utex,self.vtex]:   # release all threee textures
+        for t in [self.ytex,self.utex]:   # release all two textures
             glActiveTexture(GL_TEXTURE0)
             glBindTexture(GL_TEXTURE_2D,0)
             if glIsTexture(t):
-                glDeleteTextures(t)
+                glDeleteTextures(t) #glDeleteTextures(1, np.array([t]))
         glBindFramebuffer(GL_FRAMEBUFFER,0)
         glDeleteFramebuffers(1,[self.fbo])
         glDeleteBuffers(1,[self.pbo1])              # release pbo
@@ -605,6 +682,7 @@ class GLBridgeNV12:
         vertex_shader = glCreateShader(GL_VERTEX_SHADER)
         glShaderSource(vertex_shader, vertex_shader_source)
         glCompileShader(vertex_shader)
+        _gl_check_shader(vertex_shader,"vertex")
 
         fragment_shader_source = """
             #version 330 core
@@ -643,11 +721,13 @@ class GLBridgeNV12:
         fragment_shader = glCreateShader(GL_FRAGMENT_SHADER)
         glShaderSource(fragment_shader, fragment_shader_source)
         glCompileShader(fragment_shader)
+        _gl_check_shader(fragment_shader,'fragment')
 
         self.program = glCreateProgram()
         glAttachShader(self.program, vertex_shader)
         glAttachShader(self.program, fragment_shader)
         glLinkProgram(self.program)
+        _gl_check_program(self.program)
         # --- Clean up now that we don't need these shaders anymore.
         glDeleteShader(vertex_shader)
         glDeleteShader(fragment_shader)
@@ -738,6 +818,8 @@ class GLBridgeNV12:
 
     def blit(self,unit=GL_TEXTURE0):
         self.numplanes=len(self.player.planes)
+        if self.numplanes not in (1, 2):
+            raise ValueError(f"GLBridgeNV12 expects 1 merged or 2 (y,uv) planes, got {self.numplanes}")
         infos=[__gl_unpack__(p) for p in self.player.planes]
         self.pbosize=np.sum([nfo.size_in_bytes for nfo in infos])
         pbo_=next(self.pbos)
@@ -749,7 +831,6 @@ class GLBridgeNV12:
         for info in infos:
             dlpack_to_pbo(info,pbo_,dst_offset)
             dst_offset+=info.size_in_bytes
-        
         #update ytex
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D,self.ytex)
@@ -772,7 +853,8 @@ class GLBridgeNV12:
             self.player.height//self.uv_scale,
             GL_RG, 
             GL_UNSIGNED_BYTE, 
-            cast(infos[0].width_in_bytes*self.player.height,POINTER(c_byte))
+            #cast(infos[0].width_in_bytes*self.player.height,POINTER(c_byte))
+            cast(infos[0].stride*self.player.height,POINTER(c_byte))
         )
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
@@ -810,6 +892,7 @@ class GLBridgeYUV420:
         self.contrast=1.0
         self.brightness=0.0
         self.numplanes=-1
+        self._released = False
 
     def __del__(self):
         try:
@@ -818,15 +901,18 @@ class GLBridgeYUV420:
             pass
 
     def release(self):
+        if self._released:
+            return
+        self._released = True
         ## must be explicilety called. we cannot rely on __del__ as grabage collection being asynchronous, 
         ## the __del__ function may be called after the context has been destroyed
         glUseProgram(0)
         glDeleteProgram(self.program)               # release program
-        for t in [self.ytex,self.utex,self.vtex]:   # release all threee textures
+        for t in [self.ytex,self.utex,self.vtex]:   # release all three textures
             glActiveTexture(GL_TEXTURE0)
             glBindTexture(GL_TEXTURE_2D,0)
             if glIsTexture(t):
-                glDeleteTextures(t)
+                glDeleteTextures(t) #glDeleteTextures(1, np.array([t]))
         glBindFramebuffer(GL_FRAMEBUFFER,0)
         glDeleteFramebuffers(1,[self.fbo])
         glDeleteBuffers(1,[self.pbo1])                   # release pbo
@@ -857,6 +943,7 @@ class GLBridgeYUV420:
         vertex_shader = glCreateShader(GL_VERTEX_SHADER)
         glShaderSource(vertex_shader, vertex_shader_source)
         glCompileShader(vertex_shader)
+        _gl_check_shader(vertex_shader,"vertex")
 
         fragment_shader_source = """
             #version 330 core
@@ -895,11 +982,13 @@ class GLBridgeYUV420:
         fragment_shader = glCreateShader(GL_FRAGMENT_SHADER)
         glShaderSource(fragment_shader, fragment_shader_source)
         glCompileShader(fragment_shader)
+        _gl_check_shader(fragment_shader,"fragment")
 
         self.program = glCreateProgram()
         glAttachShader(self.program, vertex_shader)
         glAttachShader(self.program, fragment_shader)
         glLinkProgram(self.program)
+        _gl_check_program(self.program)
         # --- Clean up now that we don't need these shaders anymore.
         glDeleteShader(vertex_shader)
         glDeleteShader(fragment_shader)
@@ -999,6 +1088,8 @@ class GLBridgeYUV420:
 
     def blit(self,unit=GL_TEXTURE0):
         self.numplanes=len(self.player.planes)
+        if self.numplanes !=3:
+            raise ValueError(f"GLBridgeYUV420 expects 3 (y,u,v) planes, got {self.numplanes}")
         infos=[__gl_unpack__(p) for p in self.player.planes]
         self.pbosize=np.sum([nfo.size_in_bytes for nfo in infos])
         pbo_=next(self.pbos)
@@ -1085,6 +1176,7 @@ class GLBridgeRGB:
         self.brightness=0.0 ## fake, unused brightness for API
         self.contrast=1.0   ## fake, unused contrast for API
         self.numplanes=-1
+        self._released = False
 
     def __del__(self):
         try:
@@ -1093,6 +1185,9 @@ class GLBridgeRGB:
             pass
 
     def release(self):
+        if self._released:
+            return
+        self._released = True
         ## must be explicilety called. we cannot rely on __del__ as grabage collection being asynchronous, 
         ## the __del__ function may be called after the context has been destroyed
         glDeleteBuffers(1,[self.pbo1])                   # release pbo
@@ -1116,24 +1211,90 @@ class GLBridgeRGB:
 
     def blit(self,unit=GL_TEXTURE0):
         self.numplanes=len(self.player.planes)
+        if self.numplanes != 1:
+            raise ValueError(f"GLBridgeRGB expects a single rgb plane, got {self.numplanes}")
         info=__gl_unpack__(self.player.planes[0])
-        self.pbosize=info.width_in_bytes*info.height
+        itemsize = np.dtype(info.typestr).itemsize if info.typestr else 1
+        dst_stride = info.width * info.components * itemsize   ## tight row, in bytes
+        self.pbosize = dst_stride * info.height
         pbo_=next(self.pbos)
         ##orphaning buffer is often cheaper!
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER,pbo_)
         glBufferData(GL_PIXEL_UNPACK_BUFFER,self.pbosize,c_void_p(0),GL_STREAM_DRAW)
 
-        dlpack_to_pbo(info,pbo_,0,dst_stride=info.width) ## copy as contiguous array - can't get it to work with stride!
+        dlpack_to_pbo(info, pbo_, 0, dst_stride=dst_stride)
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_)
         
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, self.player_texture)
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, int(pbo_))
-        #if info.device_type==2:
-        #    glPixelStorei(GL_UNPACK_ROW_LENGTH, info.stride//3)
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                             self.player.width, 
                             self.player.height,
                             GL_RGB, GL_UNSIGNED_BYTE, c_void_p(0))
-        if info.device_type==2:
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+        
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
+
+class GLBridge:
+    ## auto-detecting facade: the path is chosen at the first blit(), based
+    ## on the actual plane layout, then delegates to a dedicated bridge.
+    ## pass px_format to force a path and skip detection.
+    def __init__(self, player, player_texture, px_format=None, dual=False):
+        self.player = player
+        self.player_texture = player_texture
+        self.px_format = px_format   ## 'rgb' | 'nv12' | 'yuv420' | None (auto)
+        self.dual = dual
+        self.impl = None             ## created at first blit
+        self.contrast = 1.0
+        self.brightness = 0.0
+        self.numplanes = -1
+
+    ## ---- detection ----
+    def _detect(self, planes):
+        n = len(planes)
+        if n == 2:
+            return 'nv12'                      ## av nv12: (y, uv)
+        if n == 3:
+            return 'yuv420'                    ## yuv420p: (y, u, v)
+        if n == 1:
+            info = __gl_unpack__(planes[0])
+            ref = self.player.width * self.player.height   ## frame size in pixels
+            if info.components >= 3 or info.size_in_bytes >= 2.5 * ref:
+                return 'rgb'                   ## 3-D (h,w,3) plane OR packed 2-D (h,3w)
+            if info.size_in_bytes <= 1.75 * ref:
+                return 'nv12'                  ## merged y+uv plane (~1.5x) or y-only
+            raise ValueError(f'cannot infer pixel format: 1 plane, '
+                             f'{info.size_in_bytes} bytes for a {ref}-pixel frame')
+        raise ValueError(f'cannot infer pixel format from {n} planes')
+
+    def _mk_impl(self, path):
+        if path == 'rgb':
+            return GLBridgeRGB(self.player, self.player_texture, dual=self.dual)
+        if path == 'nv12':
+            return GLBridgeNV12(self.player, self.player_texture, px_format='nv12', dual=self.dual)
+        if path == 'yuv420':
+            return GLBridgeYUV420(self.player, self.player_texture, px_format='yuv420', dual=self.dual)
+        raise ValueError(f'unsupported pixel format {path!r}')
+
+    ## ---- delegation (stable interface: blit / release / properties) ----
+    def blit(self, unit=GL_TEXTURE0):
+        if self.impl is None:
+            path = self.px_format or self._detect(self.player.planes)
+            self.impl = self._mk_impl(path)
+            self.impl.contrast = self.contrast
+            self.impl.brightness = self.brightness
+        self.impl.blit(unit)
+        self.numplanes = self.impl.numplanes
+
+    @property
+    def path(self):
+        return type(self.impl).__name__ if self.impl else None
+
+    def release(self):
+        if self.impl is not None:
+            self.impl.release()
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass

@@ -26,4 +26,4 @@ def cuda_memcpy_2d(src,dst, width, height,spitch,dpitch,**kwargs):
     cpy.dst_pitch = dpitch
     cpy.height = height
     cpy(aligned=False)
-    pycuda.driver.Context.synchronize()
+    #pycuda.driver.Context.synchronize()
