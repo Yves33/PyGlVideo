@@ -53,6 +53,9 @@ class FrameGrabberAV(object):
         raise_on_error: If ``True``, decode errors are re-raised from
             :meth:`readframe` / :meth:`seek`. If ``False`` (default) they are
             logged, stored in ``error`` and treated as end of stream.
+        device: CUDA device index for hardware decoding. Only meaningful for
+            ``hwaccel='cuda'``; ignored for software decoding and other
+            device types. Defaults to 0.
 
     Raises:
         TypeError: On unrecognized keyword arguments.
@@ -63,7 +66,7 @@ class FrameGrabberAV(object):
     SEEK_READAHEAD_LIMIT = 1000
 
     def __init__(self, hwaccel=None, tgt_format=None, is_hw_owned=False,
-                 raise_on_error=False):
+                 raise_on_error=False, device=0):
         self.hwaccel = hwaccel
         self.tgt_format = tgt_format
         if is_hw_owned and hwaccel != 'cuda':
@@ -71,6 +74,7 @@ class FrameGrabberAV(object):
             is_hw_owned = False
         self.is_hw_owned = bool(is_hw_owned)
         self.raise_on_error = raise_on_error
+        self.device = device
         self.backend = 'av'
         self.name = None
         self._reset_state()
@@ -136,6 +140,7 @@ class FrameGrabberAV(object):
         if self.hwaccel:
             if self.hwaccel in hwdevices_available():
                 hwaccel = HWAccel(device_type=self.hwaccel,
+                                  device=self.device,
                                   allow_software_fallback=False,
                                   is_hw_owned=self.is_hw_owned)
             else:
