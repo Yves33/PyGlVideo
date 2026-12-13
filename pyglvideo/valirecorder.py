@@ -1,3 +1,5 @@
+"""NVENC video encoder built on VALI, muxed with PyAV."""
+
 import logging
 import python_vali as vali
 import numpy as np
@@ -37,15 +39,16 @@ class ColorConverterVALI:
                  color_range=vali.ColorRange.MPEG):
         """Colorspace conversion chain.
 
-        :param width: Video frame width
-        :param height: Video frame height
-        :param device: GPU device identifier
-            :param color_space: colorspace for the conversion steps.
-                NOTE: VALI's RGB->YUV420 kernels only accept BT_601/MPEG
-                (BT_709 raises UNSUPPORTED_FMT_CONV_PARAMS) — verified
-                empirically; keep BT_601 here.
-        :param color_range: color range for the conversion steps (MPEG
-            = limited).
+        Args:
+            width: Video frame width.
+            height: Video frame height.
+            device: GPU device identifier.
+            color_space: Colorspace for the conversion steps. NOTE: VALI's
+                RGB->YUV420 kernels only accept BT_601/MPEG (BT_709 raises
+                UNSUPPORTED_FMT_CONV_PARAMS) — verified empirically; keep
+                BT_601 here.
+            color_range: Color range for the conversion steps (MPEG =
+                limited).
         """
         self.width = width
         self.height = height
@@ -138,23 +141,29 @@ class FrameRecorderVALI:
                  options=None,
                  device=0):
         """
-        Video encoder based on Roman Arzumanyan's VALI. 
-        Note: VALI does not implement a muxing step and instead requires AV (pyAV) for muxing.
-        :param output_path: Encoded video file path
-        :param width: output video width
-        :param height: output video height
-        :param codec: encoding codec identifier. Options: 'h264' | 'hvec
-        :param fps: output video fps
-        :param options; options passed to encoder. may include
-            'preset': 'default' | 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7'
-            'bitrate': average encoding bitrate. Can be specified as a number & unit, e.g. '10M' or '1K'
-            'tuning_info' : 'high_quality | "ultra_low_latency"'
-            'profile': 'high | low '
-            'gop': groups of pictures (interval between I-frames). string
-            'multipass': "0 | 1"
-            "lookahead": "8", # how far to look ahead (more is slower but better quality)
-            'bp')
-        :param device: what GPU device to use. Defaults to the default GPU (0)
+        NVENC video encoder via VALI, muxed with PyAV.
+
+        VALI does not implement a muxing step; encoded packets are muxed
+        into the output container by PyAV. See the class docstring for the
+        full argument reference.
+
+        Args:
+            output_path: Encoded video file path.
+            width: Output video width.
+            height: Output video height.
+            codec: Encoding codec identifier: 'h264' | 'hevc' | 'av1'.
+            fps: Output video fps.
+            options: Options passed to the encoder, merged over the defaults
+                {'preset': 'P4', 'tuning_info': 'high_quality',
+                'profile': 'main'}. Recognized keys include 'preset'
+                (P1..P7), 'tuning_info' ('high_quality' |
+                'ultra_low_latency'), 'profile' (see class docstring),
+                'bitrate' (average bitrate, e.g. '10M' or '1K'), 'gop'
+                (interval between I-frames), 'multipass' ('0' | '1') and
+                'lookahead' (how far to look ahead; more is slower but
+                better quality). The keys 'codec', 'fps' and 's' are
+                managed by the constructor.
+            device: What GPU device to use. Defaults to the default GPU (0).
         """
         self.codec = codec
         self.device = device
@@ -218,8 +227,8 @@ class FrameRecorderVALI:
         self.to_gpu=vali.PyFrameUploader(self.device)
 
         ## create av muxer
-        self.dstFile = av.open(self.output_path, 'w')
-        self.out_stream = self.dstFile.add_stream(codec,rate=self._fps)
+        self._dstfile = av.open(self.output_path, 'w')
+        self.out_stream = self._dstfile.add_stream(codec,rate=self._fps)
         self.out_stream.width = self.width
         self.out_stream.height = self.height
         self.framecnt=0
@@ -274,9 +283,9 @@ class FrameRecorderVALI:
         rawnv12=self.to_nv12.run(self.rgb_surface)
         success = self.nv_enc.EncodeSingleSurface(rawnv12, self.enc_frame, sync = True)
         if success:
-            self.mux(self.enc_frame)
+            self._mux(self.enc_frame)
 
-    def mux(self, packet_bytes):
+    def _mux(self, packet_bytes):
         """Mux one encoded packet into the output container.
 
         Packets are timestamped sequentially at the configured fps
@@ -288,7 +297,7 @@ class FrameRecorderVALI:
         pkt.dts = pkt.pts
         pkt.time_base = fractions.Fraction(1, self._fps_num)
         pkt.stream = self.out_stream
-        self.dstFile.mux(pkt)
+        self._dstfile.mux(pkt)
         self.framecnt += 1
 
     def __enter__(self):
@@ -313,10 +322,10 @@ class FrameRecorderVALI:
                 success = self.nv_enc.FlushSinglePacket(self.enc_frame)
                 if not success:
                     break
-                self.mux(self.enc_frame)
+                self._mux(self.enc_frame)
                 flushed += 1
         finally:
-            self.dstFile.close()
+            self._dstfile.close()
             logger.info("FrameRecorderVALI: closed %r after %d frames "
                         "(%d flushed on close)", self.output_path,
                         self.framecnt, flushed)

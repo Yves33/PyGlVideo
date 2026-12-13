@@ -83,7 +83,7 @@ class FrameGrabberAV(object):
         """Reset all per-file state to its pre-load value."""
         self.width = None
         self.height = None
-        self.frames_per_sec = None
+        self._frames_per_sec = None
         self.frame_info = FrameInfo(pts=-1, time_base=fractions.Fraction(0, 1),
                                     duration=-1, key=0)
         self.first_pts = -1
@@ -158,7 +158,7 @@ class FrameGrabberAV(object):
             self._video.thread_type = 'AUTO'
             self.width = self._video.width
             self.height = self._video.height
-            self.frames_per_sec = self._video.base_rate
+            self._frames_per_sec = self._video.base_rate
             self.frame_info = FrameInfo(pts=-1, time_base=self._video.time_base,
                                         duration=-1, key=0)
             self._restart_frames()
@@ -266,6 +266,11 @@ class FrameGrabberAV(object):
     ## ------------------------------------------------------------------
     ## properties
     ## ------------------------------------------------------------------
+
+    @property
+    def frames_per_sec(self):
+        """Frame rate as ``fractions.Fraction``, or ``None`` if unknown."""
+        return self._frames_per_sec
 
     @property
     def movieduration(self):

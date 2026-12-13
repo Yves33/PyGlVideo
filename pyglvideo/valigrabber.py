@@ -1,3 +1,5 @@
+"""Frame-accurate video frame grabber built on the NVIDIA VALI decoder."""
+
 import logging
 import python_vali as vali      # using VALI
 import numpy as np
@@ -101,7 +103,10 @@ class FrameGrabberVALI(object):
         self._reset_state()
 
     def load(self, filename,**kwargs):
-        '''ffmpeg / pyav uses 1µsec as time unit'''
+        """Open ``filename``, decode its first frame and rewind to it.
+
+        ffmpeg / PyAV use 1µs as their time unit.
+        """
         self.close()
         self.name = filename
         try:
@@ -114,10 +119,10 @@ class FrameGrabberVALI(object):
         if self._nvDec.Framerate:
             den_ = round(1/(self._nvDec.Timebase*self._nvDec.Framerate))
             num_ = round(self._nvDec.Framerate*den_)
-            self.frames_per_sec = fractions.Fraction(num_, den_)
+            self._frames_per_sec = fractions.Fraction(num_, den_)
         else:
             logger.warning("unknown frame rate in %r", filename)
-            self.frames_per_sec = None            ## grabber's "unknown" convention
+            self._frames_per_sec = None            ## grabber's "unknown" convention
         ## packet timebase must be a clean divisor of 1 second (e.g. 1/90000):
         if self._nvDec.Timebase <= 0 or \
            abs(1/self._nvDec.Timebase - int(1/self._nvDec.Timebase)) > 0.05:
@@ -155,6 +160,11 @@ class FrameGrabberVALI(object):
             logger.warning("cannot determine duration of %r", self.name)
             return None
         
+    @property
+    def frames_per_sec(self):
+        """Frame rate as ``fractions.Fraction``, or ``None`` if unknown."""
+        return self._frames_per_sec
+
     @property
     def movieduration(self):
         """Duration in seconds as ``fractions.Fraction``, or ``None`` if unknown."""
@@ -390,7 +400,7 @@ class FrameGrabberVALI(object):
         self.name = None
         self.width = None
         self.height = None
-        self.frames_per_sec = None
+        self._frames_per_sec = None
         self.frame_info = FrameInfo(pts=-1, time_base=fractions.Fraction(0, 1),
                                     duration=-1, key=0)
         self.first_pts = -1

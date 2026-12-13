@@ -1,3 +1,5 @@
+"""Video encoder based on PyAV."""
+
 import av
 import numpy as np
 import fractions
@@ -119,16 +121,22 @@ class FrameRecorderAV:
                           'crf':'22'}
                 ):
         """
-        Video encoder based on PyAV
-        :param output_path: Encoded video file path
-        :param width: output video width
-        :param height: output video height
-        :param codec: encoding codec identifier. Options: 'h264' | 'hevc
-        :param fps: output video fps
-        :param options: options passed to encoder. may include any option understandable by ffmepg
-            'pixel_format':  pixel format usually 'yuv420p'
-            'bitrate': average encoding bitrate. Can be specified as a number & unit, e.g. '10M' or '1K'
-            )
+        Video encoder based on PyAV (see the class docstring for details).
+
+        Args:
+            output_path: Encoded video file path.
+            width: Output video width.
+            height: Output video height.
+            codec: Encoding codec identifier: 'h264', 'hevc', 'libx264',
+                'ffv1', ...
+            fps: Output video fps.
+            options: Options passed to the encoder; may include any option
+                understandable by ffmpeg. Recognized special keys are
+                'pixel_format' ('yuv420p' by default for 1-plane rgb input,
+                'nv12' for 2-plane (y, uv) input) and 'bitrate' (average
+                bitrate in bits/s, e.g. '10M' = 10,000,000). The defaults
+                {'preset': 'slow', 'crf': '22'} are merged with the ones
+                given (caller keys win).
         """
         ## never mutate the caller's dict: work on our own copy
         _options = dict(options) if options else {'preset': 'slow', 'crf': '22'}
@@ -146,14 +154,15 @@ class FrameRecorderAV:
         self._frame_count = -1
         self._closed = False
 
-        self.container = av.open(output_path, mode="w")
-        self.stream = self.container.add_stream(codec, rate=self._fps,options=_options)
-        self.stream.width = width
-        self.stream.height = height
-        self.stream.pix_fmt=self._pxformat
+        self._container = av.open(output_path, mode="w")
+        self._stream = self._container.add_stream(codec, rate=self._fps,options=_options)
+        self._stream.width = width
+        self._stream.height = height
+        self._stream.pix_fmt=self._pxformat
 
     @property
-    def frames_per_sec():
+    def frames_per_sec(self):
+        """Frame rate of the recording as ``fractions.Fraction``."""
         return self._fps
 
     def __enter__(self):
@@ -191,8 +200,8 @@ class FrameRecorderAV:
             raise ValueError(
                 f"{self.__class__.__name__}.putframe expects 1 or 2 planes, got {len(data)}")
         elif len(data)==2:
-            if self.stream.pix_fmt!='nv12':
-                raise ValueError(f"2-plane (y,uv) frames require pixel_format 'nv12', got {self.stream.pix_fmt!r}")
+            if self._stream.pix_fmt!='nv12':
+                raise ValueError(f"2-plane (y,uv) frames require pixel_format 'nv12', got {self._stream.pix_fmt!r}")
             if not (hasattr(data[0], '__dlpack__') and hasattr(data[1], '__dlpack__')):
                 raise ValueError("2-plane frames require dlpack-compatible (y, uv) planes")
             frame=av.VideoFrame.from_dlpack(data,format='nv12')
@@ -206,8 +215,8 @@ class FrameRecorderAV:
         elif (len(data)==1) and (isinstance(data[0],np.ndarray) \
                                 or hasattr(data[0],'__buffer__')\
                                 or hasattr(data[0],'__array_interface__')):
-            if self.stream.pix_fmt!='yuv420p':
-                raise ValueError(f"1-plane rgb frames require pixel_format 'yuv420p', got {self.stream.pix_fmt!r}")
+            if self._stream.pix_fmt!='yuv420p':
+                raise ValueError(f"1-plane rgb frames require pixel_format 'yuv420p', got {self._stream.pix_fmt!r}")
             #frame=av.VideoFrame.from_ndarray(np.frombuffer(data[0],dtype=np.ubyte).reshape(self.height,self.width,3)) ## av 17.0.0 auto converts
             frame=av.VideoFrame.from_ndarray(np.asarray(data[0]).reshape(self.height, self.width, 3))
         else:
@@ -219,8 +228,8 @@ class FrameRecorderAV:
         self._frame_count += 1
         frame.pts = self._frame_count
         frame.time_base = 1 / self._fps
-        for packet in self.stream.encode(frame):
-            self.container.mux(packet)
+        for packet in self._stream.encode(frame):
+            self._container.mux(packet)
 
     def close(self):
         """Flush the encoder and close the container."""
@@ -228,7 +237,7 @@ class FrameRecorderAV:
             return
         self._closed = True
         try:
-            for packet in self.stream.encode():
-                self.container.mux(packet)
+            for packet in self._stream.encode():
+                self._container.mux(packet)
         finally:
-            self.container.close()
+            self._container.close()
