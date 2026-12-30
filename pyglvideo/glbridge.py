@@ -98,12 +98,13 @@ class CudaBridgeRGB:
         pass
 
     def mkbuffers(self):
-        ## create PBO
+        ## create PBO (cuda path only; the cpu path fetches directly into the numpy buffer)
         self.pbosize_rgb=self.width*self.height*3
-        self.pbo_rgb=GLuint(0);glGenBuffers(1,self.pbo_rgb);self.pbo_rgb=self.pbo_rgb.value ## hack to make it work with pyglet
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,self.pbo_rgb)
-        glBufferData(GL_PIXEL_UNPACK_BUFFER,self.pbosize_rgb,c_void_p(0),GL_STREAM_READ)
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
+        if self.target=='cuda':
+            self.pbo_rgb=GLuint(0);glGenBuffers(1,self.pbo_rgb);self.pbo_rgb=self.pbo_rgb.value ## hack to make it work with pyglet
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER,self.pbo_rgb)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER,self.pbosize_rgb,c_void_p(0),GL_STREAM_READ)
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0)
         if self.target=='cuda':# and CUDA_API=='PYCUDA':
             self.buffer_rgb=GPUArray((self.height,self.width*3),dtype=np.uint8)    
         elif self.target=='cpu':

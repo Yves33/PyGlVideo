@@ -137,6 +137,14 @@ class FrameGrabberVALI(object):
             self._nvCvt=OnePassConverter(self._nvDec.Format,self._nvDec.Width,self._nvDec.Height,self.device)
             ## create downloader and buffer for CUDA ->CPU ->GL pipeline
             self._nvDwn = vali.PySurfaceDownloader(self.device)
+            ## reusable per-file buffers: dimensions are fixed once the stream
+            ## is open, so allocate the decoded/converted GPU surfaces and the
+            ## CPU download scratch once instead of on every frame
+            self._surf_gpu = vali.Surface.Make(self._nvDec.Format,
+                                               self._nvDec.Width,
+                                               self._nvDec.Height, 0)
+            self._surf_converted = None
+            self._cpu_scratch = None
 
             self._duration = self._compute_duration()
             self.eos=False
@@ -320,8 +328,7 @@ class FrameGrabberVALI(object):
         valid surface; ``self.frame_info`` is left untouched (the caller
         updates it only on success).
         """
-        decoded = vali.Surface.Make(self._nvDec.Format,
-                                    self._nvDec.Width, self._nvDec.Height, 0)
+        decoded = self._surf_gpu
         success, info = self._nvDec.DecodeSingleSurface(decoded, *args, **kwargs)
         if (not success) or decoded.IsEmpty:
             if 'END_OF_STREAM' in str(info):
@@ -332,21 +339,36 @@ class FrameGrabberVALI(object):
                 self._fail(info, "decoding surface")
             return False, info
         if decoded.Format.name.lower() != self.tgt_format:
-            converted = vali.Surface.Make(vali_pixel_formats[self.tgt_format],
-                                           decoded.Width, decoded.Height, 0)
-            success, info = self._nvCvt.Run(decoded, converted, self._cc_ctx)
+            if self._surf_converted is None:
+                self._surf_converted = vali.Surface.Make(
+                    vali_pixel_formats[self.tgt_format],
+                    decoded.Width, decoded.Height, 0)
+            success, info = self._nvCvt.Run(decoded, self._surf_converted,
+                                            self._cc_ctx)
             if not success:
                 self._fail(info, "converting surface")
                 return False, info
-            decoded = converted
+            decoded = self._surf_converted
         self.decoded = decoded
         self.px_format = self.decoded.Format.name.lower()
         if self.is_hw_owned:
             return True, info
 
         fmt = self.px_format
+        if self._cpu_scratch is None:
+            ## per-file CPU download buffer (dimensions fixed after load)
+            if fmt == 'nv12':
+                self._cpu_scratch = np.zeros((3*self.height//2, self.width), np.uint8)
+            elif fmt in ('yuv420', 'yuv420p'):
+                self._cpu_scratch = np.zeros(3*self.width*self.height//2, np.uint8)
+            elif fmt in ('yuv444', 'yuv444p'):
+                self._cpu_scratch = np.zeros(3*self.width*self.height, np.uint8)
+            elif fmt == 'rgb':
+                self._cpu_scratch = np.zeros(self.width*3*self.height, np.uint8)
+            else:
+                raise ValueError(f"download to CPU not implemented for format {fmt!r}")
+        self._yuv_buffer = self._cpu_scratch
         if fmt == 'nv12':
-            self._yuv_buffer = np.zeros((3*self.height//2, self.width), np.uint8)
             success, info = self._nvDwn.Run(self.decoded, self._yuv_buffer)
             if not success:
                 self._fail(info, "downloading nv12 surface")
@@ -354,7 +376,6 @@ class FrameGrabberVALI(object):
             self._cpu_buffers = [self._yuv_buffer[:self.height],
                                  self._yuv_buffer[self.height:]]
         elif fmt in ('yuv420', 'yuv420p'):
-            self._yuv_buffer = np.zeros(3*self.width*self.height//2, np.uint8)
             success, info = self._nvDwn.Run(self.decoded, self._yuv_buffer)
             if not success:
                 self._fail(info, "downloading yuv420 surface")
@@ -365,7 +386,6 @@ class FrameGrabberVALI(object):
                 self._yuv_buffer[sz:sz+sz//4].reshape(self.height//2, self.width//2),
                 self._yuv_buffer[sz+sz//4:].reshape(self.height//2, self.width//2)]
         elif fmt in ('yuv444', 'yuv444p'):
-            self._yuv_buffer = np.zeros(3*self.width*self.height, np.uint8)
             success, info = self._nvDwn.Run(self.decoded, self._yuv_buffer)
             if not success:
                 self._fail(info, "downloading yuv444 surface")
@@ -376,14 +396,11 @@ class FrameGrabberVALI(object):
                 self._yuv_buffer[sz:2*sz].reshape(self.height, self.width),
                 self._yuv_buffer[2*sz:3*sz].reshape(self.height, self.width)]
         elif fmt == 'rgb':
-            buf = np.zeros(self.width*3*self.height, np.uint8)
-            success, info = self._nvDwn.Run(self.decoded, buf)
+            success, info = self._nvDwn.Run(self.decoded, self._yuv_buffer)
             if not success:
                 self._fail(info, "downloading rgb surface")
                 return False, info
-            self._cpu_buffers = [buf.reshape(self.height, self.width, 3)]
-        else:
-            raise ValueError(f"download to CPU not implemented for format {fmt!r}")
+            self._cpu_buffers = [self._yuv_buffer.reshape(self.height, self.width, 3)]
         return True, info
 
     def _fail(self, info, what):
@@ -438,6 +455,9 @@ class FrameGrabberVALI(object):
         self._cc_ctx = None
         self._nvCvt = None
         self._nvDwn = None
+        self._surf_gpu = None
+        self._surf_converted = None
+        self._cpu_scratch = None
         self._cpu_buffers = None
         self._yuv_buffer = None
 

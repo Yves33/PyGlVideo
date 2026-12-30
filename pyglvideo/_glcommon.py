@@ -121,6 +121,16 @@ def __gl_unpack__(plane):
                           typestr=typestr
                           )
 
+_REPACK_BUF = None
+
+
+def _repack_buffer(size):
+    global _REPACK_BUF
+    if _REPACK_BUF is None or _REPACK_BUF.nbytes < size:
+        _REPACK_BUF = np.empty(max(size, 1 << 15), np.uint8)
+    return _REPACK_BUF
+
+
 def dlpack_to_pbo(info,pbo,offset,dst_stride=None):
     if dst_stride is None:
         dst_stride = info.stride
@@ -133,13 +143,20 @@ def dlpack_to_pbo(info,pbo,offset,dst_stride=None):
                                 cast(info.ptr,POINTER(c_byte))
                                 )
         else:
-            ## padded source, tight destination: copy row by row
-            row_bytes = min(info.stride, dst_stride)
-            for row in range(info.height):
-                glBufferSubData(GL_PIXEL_UNPACK_BUFFER,
-                                offset + row * dst_stride,
-                                row_bytes,
-                                cast(info.ptr + row * info.stride, POINTER(c_byte)))
+            repack = _repack_buffer(dst_stride * info.height)
+            repacked = np.ctypeslib.as_array(cast(repack.ctypes.data, POINTER(c_byte)),
+                                             shape=(info.height, dst_stride))
+            src = np.lib.stride_tricks.as_strided(
+                np.ctypeslib.as_array(cast(info.ptr, POINTER(c_byte)),
+                                      shape=(info.stride * info.height,)),
+                shape=(info.height, min(info.stride, dst_stride)),
+                strides=(info.stride, 1))
+            repacked[:, :src.shape[1]] = src
+            if repacked.shape[1] > src.shape[1]:
+                repacked[:, src.shape[1]:] = 0
+            glBufferSubData(GL_PIXEL_UNPACK_BUFFER, offset,
+                            dst_stride * info.height,
+                            cast(repack.ctypes.data, POINTER(c_byte)))
     elif info.device_type==2:
         if CUDA_API is None:
             raise RuntimeError('dlpack_to_pbo: CUDA plane but no CUDA backend '

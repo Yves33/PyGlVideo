@@ -7,7 +7,7 @@ from cuda.core import GraphicsResource
 ## thin wrappers around cuda-python (driver-API level) and pycuda
 ##
 ## IMPORTANT: everything here uses the DRIVER api in whatever context is
-## current on the thread (a fresh non-primary one is created if none).
+## current on the thread (a primary one is created if none).
 ## The RUNTIME api (cudart.cudaMalloc/cudaMemcpy*) would initialize the
 ## device PRIMARY context, after which PyAV's hwaccel context creation fails
 ## with Errno 95 (EOPNOTSUPP) — so never call runtime api in-process.
@@ -20,13 +20,17 @@ def _check(err, what):
 
 def _ensure_context(device_id=0):
     """cuInit, then adopt the thread's current context; if none, create a
-    fresh non-primary one (leaves the primary free for PyAV's hwaccel).
+    fresh one. flags=0 makes it the device's PRIMARY context (CU_CTX_NON_PRIMARY
+    exists in no installed driver header); callers that want the primary left
+    alone for PyAV's hwaccel must have their own context current already.
     Returns the context that was current before the call (or the new one)."""
     err, = cuda.cuInit(0)
     _check(err, "cuInit")
     err, cur = cuda.cuCtxGetCurrent()
     if cur is None or int(cur) == 0:
-        err, ctx = cuda.cuCtxCreate(None, 0, cuda.CUdevice(device_id))
+        ## cuCtxCreate(flags, dev) -> (err, pctx) in cuda-python 12.9.6; the
+        ## old 3-arg form (pctx, flags, dev) raises a TypeError at call time
+        err, ctx = cuda.cuCtxCreate(0, cuda.CUdevice(device_id))
         _check(err, "cuCtxCreate")
         cuda.cuCtxSetCurrent(ctx)
         cur = ctx

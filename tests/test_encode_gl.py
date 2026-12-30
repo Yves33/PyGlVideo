@@ -259,6 +259,9 @@ class _FakePlayer:
     pytest.param(
         [np.tile(np.array([[[200, 30, 30]]], np.uint8), (H, W, 1))],
         "GLBridgeRGB", "exact"),
+    pytest.param(
+        [np.tile(np.array([[[200, 30, 30]]], np.uint8), (H, W + 8, 1))[:, :W, :]],
+        "GLBridgeRGB", "exact", id="rgb_padded_rows"),
 ])
 def test_glbridge_display_blit(bridge_mod, gl_window, planes, expect_path, check):
     """Display-side GLBridge: planes -> player_texture, read back and check.

@@ -1,5 +1,6 @@
 import os, pathlib
 #in vscode, the environment variable can be set through .env file
+os.environ["TEST_VIDEO_FILE"]="/home/yves/devel/python/assets/videos/flat/windsurf_stamped.mkv"
 if not "TEST_VIDEO_FILE" in os.environ:
     print("You must define TEST_VIDEO_FILE environment variable to point to a video file for testing. ")
     exit()
@@ -109,7 +110,7 @@ settings={ 'dec':{ 'av':  av_nvdec_gpu2gl_nv12,
                    'vali': merge({'fps':29.97, 'device':0, 'options':avopt2valiopt(enc_options)},
                                 vali_h264_nvenc_gl2gpu_nv12)
                 }}  
-BACKEND='vali'
+BACKEND='av'
 TEST_RECORDING=True
 
 class FPSCounter:
